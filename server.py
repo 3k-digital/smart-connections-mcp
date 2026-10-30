@@ -6,6 +6,8 @@ Exposes Smart Connections vector database to Claude Code via MCP protocol
 
 import asyncio
 import os
+import sys
+import time
 from pathlib import Path
 from typing import List, Dict
 import numpy as np
@@ -32,19 +34,42 @@ class SmartConnectionsDatabase:
         # Cache for embeddings
         self.embeddings_cache: Dict[str, Dict] = {}
         self.embeddings_loaded = False  # Lazy loading flag
+        # The HTTP server lives for days; the plugin keeps re-embedding.
+        # Reload when the .ajson set changed, checked at most every 30 s.
+        self._snapshot = None
+        self._last_check = 0.0
+        self.reload_check_interval = 30.0
 
     def ensure_model_loaded(self):
         """Lazy load the embedding model on first use"""
         if self.model is None:
             self.model = SentenceTransformer(self.model_name)
 
-    def load_embeddings(self):
-        """Load all .ajson embedding files (lazy loading)"""
-        if self.embeddings_loaded:
-            return  # Already loaded
+    def _ajson_snapshot(self):
+        """(file count, newest mtime) of the .ajson set — cheap change detector."""
+        count, newest = 0, 0.0
+        for p in self.multi_path.glob("*.ajson"):
+            count += 1
+            newest = max(newest, p.stat().st_mtime)
+        return count, newest
 
+    def load_embeddings(self):
+        """Load all .ajson embedding files; reload when they changed since the last load."""
         if not self.multi_path.exists():
             return
+
+        if self.embeddings_loaded:
+            now = time.monotonic()
+            if now - self._last_check < self.reload_check_interval:
+                return
+            self._last_check = now
+            if self._ajson_snapshot() == self._snapshot:
+                return
+        # Build into a local dict and swap at the end, so concurrent searches
+        # keep using the old index instead of a half-loaded one.
+        cache: Dict[str, Dict] = {}
+        self._snapshot = self._ajson_snapshot()
+        self._last_check = time.monotonic()
 
         # bge-micro-v2 produces 384-d vectors. Track first valid dim,
         # reject vectors that don't match (catches half-written ajson during re-embed races).
@@ -105,7 +130,7 @@ class SmartConnectionsDatabase:
                                 path = key.split(':', 1)[1].split('#', 1)[0]
 
                             # Store in cache
-                            self.embeddings_cache[key] = {
+                            cache[key] = {
                                 'path': path,
                                 'vector': arr,
                                 'text': item.get('text', ''),
@@ -118,9 +143,14 @@ class SmartConnectionsDatabase:
                 # Skip malformed files
                 continue
 
+        self.embeddings_cache = cache
         self.embeddings_loaded = True
+        print(
+            f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] [smart-connections-mcp] loaded "
+            f"{count} vectors from {self._snapshot[0]} ajson files",
+            file=sys.stderr, flush=True,
+        )
         if skipped_bad_vec:
-            import sys
             print(
                 f"[smart-connections-mcp] skipped {skipped_bad_vec} entries "
                 f"with malformed/partial vectors (expected_dim={expected_dim})",

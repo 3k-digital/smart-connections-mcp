@@ -24,17 +24,43 @@ import sys
 
 # pythonw.exe (boot autostart) has no console: sys.stdout/sys.stderr are None,
 # so the first print()/logging write (server.py init, uvicorn, rich) raises
-# AttributeError and kills the process before the port binds. Redirect None
-# streams to a logfile so pythonw behaves like a console run.
-if sys.stdout is None or sys.stderr is None:
-    _log = open(
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), "mcp_http.log"),
-        "a", buffering=1, encoding="utf-8",
-    )
-    if sys.stdout is None:
-        sys.stdout = _log
-    if sys.stderr is None:
-        sys.stderr = _log
+# AttributeError and kills the process before the port binds. The uv-venv
+# pythonw.exe is only a launcher that spawns python.exe on a hidden console,
+# where the streams even report isatty() but nobody sees them. So every run
+# logs to file; a live stream is mirrored as well.
+class _Tee:
+    def __init__(self, *streams):
+        self.streams = [s for s in streams if s is not None]
+
+    def write(self, data):
+        for s in self.streams:
+            try:
+                s.write(data)
+            except (OSError, ValueError):
+                pass
+        return len(data)
+
+    def flush(self):
+        for s in self.streams:
+            try:
+                s.flush()
+            except (OSError, ValueError):
+                pass
+
+    def isatty(self):
+        return False
+
+
+_log = open(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "mcp_http.log"),
+    "a", buffering=1, encoding="utf-8",
+)
+sys.stdout = _Tee(_log, sys.stdout)
+sys.stderr = _Tee(_log, sys.stderr)
+
+import time
+
+print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] mcp_http start, pid {os.getpid()}", flush=True)
 
 from pathlib import Path
 
