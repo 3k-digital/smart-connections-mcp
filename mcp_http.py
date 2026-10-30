@@ -105,8 +105,8 @@ def get_context_blocks(query: str, max_blocks: int = 5) -> dict:
 
 def warm() -> None:
     """Preload model + embeddings so the first client query is already warm."""
-    db.ensure_model_loaded()
     db.load_embeddings()
+    db.ensure_model_loaded()
 
 
 if __name__ == "__main__":

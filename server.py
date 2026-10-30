@@ -13,6 +13,8 @@ from typing import List, Dict
 import numpy as np
 from sentence_transformers import SentenceTransformer
 
+import smart_env_v3
+
 from mcp.server.models import InitializationOptions
 import mcp.types as types
 from mcp.server import Server
@@ -27,9 +29,13 @@ class SmartConnectionsDatabase:
         self.smart_env_path = self.vault_path / ".smart-env"
         self.multi_path = self.smart_env_path / "multi"
 
-        # Lazy load embedding model (same as Smart Connections uses)
+        # Lazy load embedding model (same as Smart Connections uses). With a v3
+        # store the active plugin model decides; the legacy store is bge-micro.
         self.model = None
+        self._loaded_model_name = None
         self.model_name = 'TaylorAI/bge-micro-v2'
+        self.query_prefix = ''
+        self.store_info = 'legacy multi/*.ajson'
 
         # Cache for embeddings
         self.embeddings_cache: Dict[str, Dict] = {}
@@ -42,21 +48,80 @@ class SmartConnectionsDatabase:
 
     def ensure_model_loaded(self):
         """Lazy load the embedding model on first use"""
-        if self.model is None:
+        if self.model is None or self._loaded_model_name != self.model_name:
             self.model = SentenceTransformer(self.model_name)
+            self._loaded_model_name = self.model_name
 
     def _ajson_snapshot(self):
-        """(file count, newest mtime) of the .ajson set — cheap change detector."""
+        """Cheap change detector over the files the active store reads."""
+        if smart_env_v3.is_v3(self.smart_env_path):
+            model = smart_env_v3.active_model(self.smart_env_path)
+            fp = model["fingerprint"] if model else None
+            stats = []
+            for p in smart_env_v3.snapshot_files(self.smart_env_path, fp or ""):
+                st = p.stat() if p.exists() else None
+                stats.append((st.st_mtime, st.st_size) if st else None)
+            return ("v3", fp, tuple(stats))
         count, newest = 0, 0.0
         for p in self.multi_path.glob("*.ajson"):
             count += 1
             newest = max(newest, p.stat().st_mtime)
         return count, newest
 
+    def _item_text(self, item: Dict) -> str:
+        """Stored text (legacy) or the block's line range read from the note (v3)."""
+        if item.get('text'):
+            return item['text']
+        lines = item.get('lines') or []
+        if len(lines) != 2:
+            return ''
+        try:
+            note = (self.vault_path / item['path']).read_text(encoding='utf-8').splitlines()
+            return '\n'.join(note[lines[0] - 1:lines[1]])
+        except (OSError, TypeError, ValueError):
+            return ''
+
+    def _load_v3(self) -> bool:
+        """Load the Smart Environment v3 store; False if no usable active model."""
+        model = smart_env_v3.active_model(self.smart_env_path)
+        if not model or not model["query_model"]:
+            print(f"[smart-connections-mcp] v3 store, but no supported active model: {model}",
+                  file=sys.stderr, flush=True)
+            return False
+        cache, skipped = smart_env_v3.load_cache(self.smart_env_path, model)
+        self.model_name = model["query_model"]
+        self.query_prefix = model["query_prefix"]
+        self.store_info = f"v3 {model['model_key']} ({model['fingerprint']})"
+        self.embeddings_cache = cache
+        self.embeddings_loaded = True
+        print(
+            f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] [smart-connections-mcp] loaded "
+            f"{len(cache)} vectors, {self.store_info}, {skipped} block refs without vector",
+            file=sys.stderr, flush=True,
+        )
+        return True
+
     def load_embeddings(self):
-        """Load all .ajson embedding files; reload when they changed since the last load."""
+        """Load the embedding store; reload when it changed since the last load."""
+        if self.embeddings_loaded:
+            now = time.monotonic()
+            if now - self._last_check < self.reload_check_interval:
+                return
+            self._last_check = now
+            if self._ajson_snapshot() == self._snapshot:
+                return
+
+        if smart_env_v3.is_v3(self.smart_env_path):
+            self._snapshot = self._ajson_snapshot()
+            self._last_check = time.monotonic()
+            if self._load_v3():
+                return
+
         if not self.multi_path.exists():
             return
+        self.model_name = 'TaylorAI/bge-micro-v2'
+        self.query_prefix = ''
+        self.store_info = 'legacy multi/*.ajson'
 
         if self.embeddings_loaded:
             now = time.monotonic()
@@ -169,12 +234,12 @@ class SmartConnectionsDatabase:
         Returns:
             List of results with path, score, and metadata
         """
-        # Lazy load model and embeddings on first use
-        self.ensure_model_loaded()
+        # Embeddings first: loading them decides which query model is needed
         self.load_embeddings()
+        self.ensure_model_loaded()
 
         # Encode query
-        query_vec = self.model.encode(query)
+        query_vec = self.model.encode(self.query_prefix + query)
         query_vec = query_vec / np.linalg.norm(query_vec)  # Normalize
 
         # Compute similarities
@@ -193,7 +258,7 @@ class SmartConnectionsDatabase:
                     'similarity': similarity,
                     'lines': item.get('lines'),
                     'metadata': item.get('metadata', {}),
-                    'text_preview': item.get('text', '')[:200] if item.get('text') else ''
+                    'text_preview': self._item_text(item)[:200]
                 })
 
         # Sort by similarity descending
@@ -260,11 +325,11 @@ class SmartConnectionsDatabase:
         Returns:
             List of block contents with metadata
         """
-        # Lazy load model and embeddings on first use
-        self.ensure_model_loaded()
+        # Embeddings first: loading them decides which query model is needed
         self.load_embeddings()
+        self.ensure_model_loaded()
 
-        query_vec = self.model.encode(query)
+        query_vec = self.model.encode(self.query_prefix + query)
         query_vec = query_vec / np.linalg.norm(query_vec)
 
         results = []
@@ -284,7 +349,7 @@ class SmartConnectionsDatabase:
                     'path': item['path'],
                     'similarity': similarity,
                     'lines': item.get('lines'),
-                    'text': item.get('text', '')
+                    'text': self._item_text(item)
                 })
 
         results.sort(key=lambda x: x['similarity'], reverse=True)
