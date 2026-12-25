@@ -157,7 +157,7 @@ get_context_blocks(query: "transformation through embodiment")
 1. **Reads existing embeddings** from `.smart-env/multi/*.ajson`
 2. **No re-indexing needed** - uses Smart Connections' work
 3. **Same model** (BGE-micro-v2) for query encoding
-4. **Cosine similarity** to rank results
+4. **Cosine similarity** to rank results; `04-Archive/`, `00-Logs/` and `00-Inbox/` rank 0.05 lower (`rank_score` in `server.py`)
 5. **Returns JSON** with file paths, similarity scores, metadata
 
 ## Tools Provided

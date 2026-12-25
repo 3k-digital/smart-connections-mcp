@@ -21,6 +21,17 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 
 
+# Archived versions, logs and inbox drafts rank a little lower, so that they do not stand above the valid note.
+# They stay findable, and the reported similarity stays the measured one.
+DEMOTED = ("04-Archive/", "00-Logs/", "00-Inbox/")
+DEMOTE_BY = 0.05
+
+
+def rank_score(result: Dict) -> float:
+    """Sort key for results: similarity, reduced for the DEMOTED folders"""
+    return result['similarity'] - (DEMOTE_BY if result['path'].startswith(DEMOTED) else 0.0)
+
+
 class SmartConnectionsDatabase:
     """Interface to Smart Connections .smart-env vector database"""
 
@@ -261,8 +272,8 @@ class SmartConnectionsDatabase:
                     'text_preview': self._item_text(item)[:200]
                 })
 
-        # Sort by similarity descending
-        results.sort(key=lambda x: x['similarity'], reverse=True)
+        # Best rank first
+        results.sort(key=rank_score, reverse=True)
 
         return results[:limit]
 
@@ -311,7 +322,7 @@ class SmartConnectionsDatabase:
                 'metadata': item.get('metadata', {})
             })
 
-        results.sort(key=lambda x: x['similarity'], reverse=True)
+        results.sort(key=rank_score, reverse=True)
         return results[:limit]
 
     def get_context_blocks(self, query: str, max_blocks: int = 5) -> List[Dict]:
@@ -352,7 +363,7 @@ class SmartConnectionsDatabase:
                     'text': self._item_text(item)
                 })
 
-        results.sort(key=lambda x: x['similarity'], reverse=True)
+        results.sort(key=rank_score, reverse=True)
         return results[:max_blocks]
 
 
